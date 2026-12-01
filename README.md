@@ -19,6 +19,15 @@ The first time, Chrome may need to download its Swedish language pack. Click the
 
 - Press `T` on the player page to switch between English and the original.
 - A 🐫 badge appears in the corner for a few seconds when translation is on and working.
-- Click the extension icon for settings: on/off, show Swedish too, text size, background.
+- Click the extension icon for settings: on/off, show Swedish too, smarter translation, text size, background.
 
 <img src="settings.png" alt="The settings pane: translate on/off, show Swedish too, text size and background sliders" width="281">
+
+## Smarter translation
+
+The built-in translator works one line at a time, so idioms and slang often come out word for word ("There is no cow on the ice"). Turn on "Smarter translation" in the settings and each line is also rewritten by Chrome's on-device language model (Gemini Nano), which is given the lines around it and asked for what an English speaker would actually say ("Fancy a coffee later?" rather than "Are we going to have a coffee later, right?").
+
+- It still runs on your computer; nothing is sent to a server.
+- It works a few lines ahead of playback. The plain translation is shown until the smarter one is ready, for example right after you start a programme or skip ahead.
+- It needs a computer that can run Chrome's on-device model (roughly 16 GB of memory and 22 GB of free disk), and Chrome downloads the model the first time. The settings pane says whether it is available. If it is not, you get the plain translation.
+- It is a small model. Most lines read more naturally, but it can still get an idiom wrong.

@@ -4,17 +4,42 @@
 // video.textTracks, and draws the current one into #html-subtitles. We translate
 // the upcoming cues ahead of time with Chrome's on-device Translator, so the
 // English line is already cached when its cue comes up.
+//
+// With "Smarter translation" on, a second pass rewrites those lines with
+// Chrome's on-device language model (Gemini Nano), a few cues at a time and
+// with the dialogue before them as context, so idioms and slang come out as
+// English rather than word for word. The plain translation is shown until the
+// smarter one is ready, and whenever the model is unavailable.
 (() => {
   if (window.__kamel) return;
   window.__kamel = true;
 
   const LOOKAHEAD_S = 120;
+  const SMART_BATCH = 6; // cues per request to the language model
+  const SMART_CONTEXT = 4; // earlier cues sent along as context
+  const SMART_PROMPT =
+    'You translate Swedish TV subtitles into natural, idiomatic English subtitles. ' +
+    'You get numbered Swedish lines, each followed by a rough machine translation, ' +
+    'and sometimes the dialogue that came just before them. Translate the meaning, ' +
+    'not the words: render idioms and slang the way an English speaker would say them, ' +
+    'use the earlier dialogue to work out who and what is meant, keep names as they are, ' +
+    'and keep each line short enough to read as a subtitle. Do not add or explain anything. ' +
+    'Reply with exactly one English line per number, formatted "N: text", and nothing else.';
   const root = document.documentElement;
 
   const cache = new Map(); // normalised Swedish cue text -> English
   // Settings arrive from bridge.js (see there); these are the defaults.
   let on = true;
+  let smart = false;
   let sizeScale = 1;
+
+  const smartCache = new Map(); // Swedish cue text (see key) -> smarter English
+  let model = null;
+  let modelCreating = null;
+  let nextModelAttempt = 0;
+  let smartProblem = '';
+  let smartBusy = false;
+  let smartAnnounced = false;
 
   let translator = null;
   let creating = null;
@@ -32,6 +57,16 @@
 
   const norm = (text) =>
     text.split('\n').map((l) => l.replace(/<[^>]+>/g, '').trim()).filter(Boolean).join('\n');
+
+  // Line breaks differ between the track and what the player draws.
+  const key = (text) => text.replace(/\s+/g, ' ');
+
+  // Two speakers ("-Hej." / "-Hej.") stay on separate lines; a sentence that
+  // was just wrapped over two lines is translated as one.
+  function splitParts(text) {
+    const lines = text.split('\n');
+    return lines.length > 1 && lines.every((l) => l.startsWith('-')) ? lines : [lines.join(' ')];
+  }
 
   const subsContainer = () => document.getElementById('html-subtitles');
 
@@ -118,12 +153,8 @@
   }
 
   async function translateCue(tr, text) {
-    const lines = text.split('\n');
-    // Two speakers ("-Hej." / "-Hej.") stay on separate lines; a sentence that
-    // was just wrapped over two lines is translated as one.
-    const parts = lines.length > 1 && lines.every((l) => l.startsWith('-')) ? lines : [lines.join(' ')];
     const out = [];
-    for (const part of parts) out.push((await tr.translate(part)).trim());
+    for (const part of splitParts(text)) out.push((await tr.translate(part)).trim());
     return out.join('\n');
   }
 
@@ -150,9 +181,146 @@
     }
   }
 
+  async function getModel() {
+    if (model) return model;
+    if (!('LanguageModel' in self)) {
+      smartProblem = 'Smarter translation needs Chrome\'s on-device AI, which this Chrome does not have';
+      return null;
+    }
+    if (modelCreating) return modelCreating;
+    if (Date.now() < nextModelAttempt) return null;
+    nextModelAttempt = Date.now() + 10000;
+    const options = {
+      initialPrompts: [{ role: 'system', content: SMART_PROMPT }],
+      expectedOutputs: [{ type: 'text', languages: ['en'] }],
+    };
+    // A low temperature keeps it from getting creative; not every Chrome lets a
+    // page set it, so fall back to the defaults.
+    modelCreating = LanguageModel.create({ ...options, temperature: 0.2, topK: 3 })
+      .catch(() => LanguageModel.create(options))
+      .then(
+        (m) => {
+          smartProblem = '';
+          return (model = m);
+        },
+        () => {
+          // Usually: the model still needs downloading (a few GB), which Chrome
+          // only starts after a click or key press on the page.
+          smartProblem = 'Smarter translation not ready: click the page once so Chrome can download its AI model';
+          return null;
+        },
+      ).finally(() => { modelCreating = null; });
+    return modelCreating;
+  }
+
+  // The next few cues that have a plain translation but no smarter one yet,
+  // plus the cues just before them for context.
+  function nextSmartBatch() {
+    const video = findVideo();
+    const track = findTrack(video);
+    if (!track) return null;
+    const cues = track.cues;
+    const t = video.currentTime;
+    const texts = [];
+    let first = -1;
+    for (let i = 0; i < cues.length && texts.length < SMART_BATCH; i++) {
+      if (cues[i].endTime < t - 1) continue;
+      if (cues[i].startTime > t + LOOKAHEAD_S) break;
+      const text = norm(cues[i].text);
+      if (!text || smartCache.has(key(text)) || texts.includes(text)) continue;
+      if (!cache.has(text)) break; // the plain pass has not got this far yet
+      if (first < 0) first = i;
+      texts.push(text);
+    }
+    if (!texts.length) return null;
+    const context = [];
+    for (let i = first - 1; i >= 0 && context.length < SMART_CONTEXT; i--) {
+      const text = norm(cues[i].text);
+      if (text && text !== context[0] && !texts.includes(text)) context.unshift(text);
+    }
+    return { texts, context };
+  }
+
+  async function smartTranslate(lm, { texts, context }) {
+    const flat = (text) => key(text);
+    let prompt = '';
+    if (context.length) {
+      prompt += 'Earlier dialogue, for context only:\n';
+      for (const text of context) {
+        const english = smartCache.get(key(text)) ?? cache.get(text);
+        prompt += flat(text) + (english ? '  =>  ' + flat(english) : '') + '\n';
+      }
+      prompt += '\nTranslate these:\n';
+    }
+    // One numbered item per speaker line; the leading dash is put back by us.
+    const items = [];
+    texts.forEach((text, cue) => {
+      const rough = (cache.get(text) || '').split('\n');
+      splitParts(text).forEach((part, j) => {
+        const dash = part.startsWith('-');
+        const strip = (s) => (s || '').replace(/^-\s*/, '');
+        items.push({ cue, dash, sv: dash ? strip(part) : part, rough: dash ? strip(rough[j]) : rough[j] || '' });
+      });
+    });
+    prompt += items.map((it, n) => `${n + 1}: ${it.sv}\n   (rough: ${it.rough})`).join('\n');
+
+    // Each request starts from a fresh copy of the session, so the model's
+    // limited memory never fills up over an episode.
+    const session = await lm.clone();
+    let reply;
+    try {
+      reply = await session.prompt(prompt);
+    } finally {
+      session.destroy();
+    }
+    for (const row of reply.split('\n')) {
+      const m = row.match(/^\s*(\d+)\s*[:.)]\s*(.+)$/);
+      const item = m && items[m[1] - 1];
+      if (!item || item.english) continue;
+      const english = m[2].replace(/\s*\(rough:.*$/i, '').replace(/^-\s*/, '').trim();
+      // A reply much longer than the line is the model rambling; skip it.
+      if (english && english.length <= Math.max(60, item.sv.length * 3)) item.english = english;
+    }
+    texts.forEach((text, cue) => {
+      const mine = items.filter((it) => it.cue === cue);
+      // Any line the model skipped or mangled keeps its plain translation.
+      const english = mine.every((it) => it.english)
+        ? mine.map((it) => (it.dash ? '-' : '') + it.english).join('\n')
+        : cache.get(text);
+      if (smartCache.size > 5000) smartCache.clear();
+      smartCache.set(key(text), english);
+    });
+  }
+
+  async function smartPump() {
+    if (smartBusy || !on || !smart) return;
+    smartBusy = true;
+    try {
+      const lm = await getModel();
+      if (!smartAnnounced && (lm || smartProblem)) {
+        smartAnnounced = true;
+        if (on && smart) toast(lm ? 'Smarter translation on' : smartProblem, 5000);
+      }
+      if (!lm) return;
+      for (let batch; on && smart && (batch = nextSmartBatch()); ) {
+        try {
+          await smartTranslate(lm, batch);
+        } catch (err) {
+          console.warn('[kamel] smarter translation failed', err);
+          try { lm.destroy(); } catch {}
+          model = null; // a new session is created on a later tick
+          break;
+        }
+        render();
+      }
+    } finally {
+      smartBusy = false;
+    }
+  }
+
   function render() {
     const text = on ? currentText() : '';
-    const out = text ? cache.get(text) ?? text : '';
+    const out = text ? (smart && smartCache.get(key(text))) || (cache.get(text) ?? text) : '';
     if (out !== shown) {
       shown = out;
       line.textContent = out;
@@ -219,6 +387,9 @@
     const was = on;
     on = s.on !== false;
     if (on !== was && announcedVideo) on ? announce() : announceOff();
+    const wasSmart = smart;
+    smart = !!s.smart;
+    if (smart && !wasSmart) smartAnnounced = false;
     sizeScale = (Number.isFinite(s.size) ? s.size : 100) / 100;
     root.classList.toggle('kamel-on', on);
     root.classList.toggle('kamel-dual', !!s.dual);
@@ -251,6 +422,7 @@
       mount();
       render();
       pump();
+      smartPump();
     } catch (err) {
       console.warn('[kamel]', err);
     }

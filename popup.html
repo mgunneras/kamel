@@ -87,13 +87,16 @@
   .slider output { color: var(--muted); font-variant-numeric: tabular-nums; }
   input[type="range"] { width: 100%; margin: 6px 0 0; }
 
-  #status {
+  #status, #smartStatus {
     margin: 0;
-    padding-top: 9px;
-    border-top: 1px solid var(--line);
     color: var(--muted);
     font-size: 11px;
   }
+  #status {
+    padding-top: 9px;
+    border-top: 1px solid var(--line);
+  }
+  #smartStatus { padding-top: 4px; }
   @media (prefers-reduced-motion: reduce) {
     input[type="checkbox"], input[type="checkbox"]::after { transition: none; }
   }
@@ -112,6 +115,11 @@
     <input type="checkbox" id="dual">
   </label>
 
+  <label class="row">
+    <span>Smarter translation<span class="hint">Uses the surrounding dialogue, so idioms and slang read naturally. On-device, a little slower</span></span>
+    <input type="checkbox" id="smart">
+  </label>
+
   <div class="slider">
     <div><label for="size">Text size</label><output id="sizeOut"></output></div>
     <input type="range" id="size" min="60" max="160" step="5">
@@ -123,6 +131,7 @@
   </div>
 
   <p id="status"></p>
+  <p id="smartStatus" hidden></p>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -5,7 +5,7 @@
 // settings across on attributes of <html>:
 //   data-kamel      settings, storage -> page
 //   data-kamel-set  a change made in the page (the T key), page -> storage
-const DEFAULTS = { on: true, dual: false, size: 100, bg: 70 };
+const DEFAULTS = { on: true, dual: false, smart: false, size: 100, bg: 70 };
 const root = document.documentElement;
 
 async function push() {
