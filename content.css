@@ -3,6 +3,12 @@ html.kamel-on:not(.kamel-dual) #html-subtitles > :not(.kamel-box) {
   display: none !important;
 }
 
+/* The same on SVT Play, where the lines sit next to a marker element. Hidden
+   rather than removed, so they keep their place. */
+html.kamel-on:not(.kamel-dual) .video-player__text-tracks ~ :not(.kamel-box) {
+  visibility: hidden !important;
+}
+
 html.kamel-dual .kamel-box {
   margin-top: 4px;
 }
@@ -34,13 +40,20 @@ html.kamel-on .kamel-box.kamel-has-text {
   display: block;
 }
 
-/* Used only when the player has no #html-subtitles container to sit in. */
+/* Used when the player has no #html-subtitles container to sit in (SVT Play). */
 .kamel-box.kamel-floating {
   position: absolute;
   left: 50%;
   bottom: 8%;
+  width: max-content;
+  margin: 0;
   transform: translateX(-50%);
   z-index: 2147483000;
+}
+
+/* Next to the Swedish lines; content.js sets the top. */
+.kamel-box.kamel-floating.kamel-placed {
+  bottom: auto;
 }
 
 .kamel-toast {
@@ -59,6 +72,12 @@ html.kamel-on .kamel-box.kamel-has-text {
   font: 500 22px/1.2 system-ui, sans-serif;
   pointer-events: none;
   animation: kamel-in 0.2s ease-out;
+}
+
+/* Top centre on SVT Play, whose player keeps its title in the top left. */
+html.kamel-svt .kamel-toast {
+  left: 50%;
+  translate: -50% 0;
 }
 
 /* The camel. */

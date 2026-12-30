@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Kamel: Swedish to English subtitles",
-  "version": "1.3",
+  "version": "1.5",
   "background": { "service_worker": "background.js" },
-  "description": "Translates TV4 Play subtitles to English on-device with Chrome's built-in translator. Press T to toggle.",
+  "description": "Translates TV4 Play and SVT Play subtitles to English on-device with Chrome's built-in translator. Press T to toggle.",
   "minimum_chrome_version": "138",
   "permissions": ["storage"],
   "action": {
@@ -12,12 +12,12 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://www.tv4play.se/*"],
+      "matches": ["https://www.tv4play.se/*", "https://www.svtplay.se/*"],
       "js": ["bridge.js"],
       "run_at": "document_start"
     },
     {
-      "matches": ["https://www.tv4play.se/*"],
+      "matches": ["https://www.tv4play.se/*", "https://www.svtplay.se/*"],
       "js": ["content.js"],
       "css": ["content.css"],
       "run_at": "document_idle",

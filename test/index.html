@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Kamel: smarter translation test</title>
+<style>
+  body { font: 13px/1.4 system-ui, sans-serif; margin: 16px; color-scheme: light dark; }
+  table { border-collapse: collapse; margin-top: 12px; }
+  td, th { border: 1px solid #8884; padding: 3px 8px; text-align: left; vertical-align: top; }
+  tr.fail td { background: #f002; }
+  .muted { opacity: 0.6; }
+  #player { position: relative; height: 60px; }
+  video { display: none; }
+</style>
+<h1>Smarter translation test</h1>
+<p>
+  Runs content.js against a fake subtitle track made from sentences.js and checks every line.
+  Serve the repo folder (<code>python3 -m http.server</code>) and open <code>/test/</code> in Chrome.
+  Add <code>?src=path</code> to test another copy of content.js. Takes a few minutes.
+</p>
+<p id="status">Starting…</p>
+<div id="player"><video id="v"></video><div id="html-subtitles"><span id="cur"></span></div></div>
+<div id="summary"></div>
+<table id="rows"></table>
+
+<script src="sentences.js"></script>
+<script>
+const params = new URLSearchParams(location.search);
+// ?fake=1 tests the negation check alone, with scripted model answers.
+const FAKE = params.has('fake');
+const SENTENCES = FAKE ? window.GUARD.map(([sv]) => ['guard', sv]) : window.SENTENCES;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const status = (text) => { document.getElementById('status').textContent = text; };
+
+const parts = (text) => {
+  const lines = text.split('\n');
+  return lines.length > 1 && lines.every((l) => l.startsWith('-')) ? lines : [lines.join(' ')];
+};
+const flat = (text) => (text || '').replace(/\s+/g, ' ').replace(/(^| )- /g, '$1-').trim();
+
+// Record everything content.js asks the language model, so we can show the
+// model's own answer next to what ends up on screen, and know when it is done.
+const lm = { created: false, inflight: 0, last: 0, log: [], settings: null };
+if (FAKE) {
+  const answers = new Map();
+  for (const [sv, answer] of window.GUARD) {
+    const from = parts(sv);
+    parts(answer).forEach((a, i) => answers.set(from[i].replace(/^-\s*/, ''), a.replace(/^-\s*/, '')));
+  }
+  const session = {
+    clone: async () => session,
+    destroy() {},
+    prompt: async (p) => {
+      const body = p.includes('Translate these:') ? p.slice(p.indexOf('Translate these:')) : p;
+      const r = [...body.matchAll(/^(\d+): (.*)\n\s+\(draft: (.*)\)$/gm)]
+        .map((m) => `${m[1]}: ${answers.get(m[2]) ?? m[3]}`).join('\n');
+      lm.log.push({ p, r });
+      lm.last = Date.now();
+      return r;
+    },
+  };
+  self.LanguageModel = { create: async () => { lm.created = true; lm.last = Date.now(); return session; } };
+} else if ('LanguageModel' in self) {
+  const create = LanguageModel.create.bind(LanguageModel);
+  const wrap = (s) => ({
+    clone: async () => wrap(await s.clone()),
+    destroy: () => s.destroy(),
+    prompt: async (p) => {
+      lm.inflight++;
+      try {
+        const r = await s.prompt(p);
+        lm.log.push({ p, r });
+        return r;
+      } finally {
+        lm.inflight--;
+        lm.last = Date.now();
+      }
+    },
+  });
+  LanguageModel.create = async (options) => {
+    const s = await create(options);
+    lm.created = true;
+    lm.last = Date.now();
+    lm.settings = { temperature: s.temperature, topK: s.topK };
+    return wrap(s);
+  };
+}
+
+// Fake player: a text track with every sentence inside content.js's look-ahead.
+const track = document.getElementById('v').addTextTrack('subtitles', 'sv', 'sv');
+track.mode = 'hidden';
+const step = Math.min(3, 110 / SENTENCES.length);
+SENTENCES.forEach(([, sv], i) => track.addCue(new VTTCue(i * step, (i + 1) * step - 0.05, sv)));
+document.documentElement.dataset.kamel = JSON.stringify({ on: true, smart: true, size: 100, bg: 70 });
+
+const NEG_EN = /\b(not|never|no|nobody|nothing|none|nowhere|neither|nor|without|hardly|barely|cannot)\b|n['’]t\b/i;
+const negated = (s) => NEG_EN.test(s.replace(/\bno\b\s*([,.!?]|$)/gi, ' '));
+// Wording that has no business in the translation of a plain line.
+const SLANG = /kick(ed)? the bucket|croak|bolted|\b(dude|bro|buddy|pal|mate|kiddo|folks|cops?|bucks?|heck|damn\w*|hell|crap|bloody|freaking|bonkers|nuts|gonna|wanna|gotta|ain't|y'all|chill|awesome|guy)\b|fancy a|hit the hay|shut-?eye/i;
+
+function check([kind, , must, mustNot], english) {
+  const text = flat(english);
+  const why = [];
+  if (!text) why.push('empty');
+  if (must && !new RegExp(must.source, 'i').test(text)) why.push('meaning');
+  if (mustNot && new RegExp(mustNot.source, 'i').test(text)) why.push('word for word');
+  if ((kind === 'plain' || kind === 'pos') && negated(text)) why.push('negated');
+  if (kind === 'neg' && !negated(text)) why.push('negation lost');
+  if (kind !== 'idiom' && SLANG.test(text)) why.push('slang');
+  return why;
+}
+
+async function run() {
+  status('Plain translation…');
+  const tr = await Translator.create({ sourceLanguage: 'sv', targetLanguage: 'en' });
+  const plain = [];
+  for (const [, sv] of SENTENCES) {
+    const out = [];
+    for (const part of parts(sv)) out.push((await tr.translate(part)).trim());
+    plain.push(out.join('\n'));
+  }
+
+  const src = params.get('src') || '../content.js';
+  await new Promise((resolve, reject) => {
+    const el = document.createElement('script');
+    el.src = src;
+    el.onload = resolve;
+    el.onerror = reject;
+    document.head.appendChild(el);
+  });
+
+  const started = Date.now();
+  while (!(lm.created && lm.log.length && !lm.inflight && Date.now() - lm.last > 5000)) {
+    status(lm.created ? `Smarter pass: ${lm.log.length} requests so far…` : 'Waiting for the language model to load…');
+    if (Date.now() - started > 20 * 60000) break;
+    await sleep(1000);
+  }
+  const seconds = Math.round((lm.last - started) / 1000);
+
+  // What the model itself answered, per speaker line.
+  const raw = new Map();
+  for (const { p, r } of lm.log) {
+    const asked = {};
+    const body = p.includes('Translate these:') ? p.slice(p.indexOf('Translate these:')) : p;
+    for (const m of body.matchAll(/^(\d+): (.*)\n\s+\((?:draft|rough): /gm)) asked[m[1]] = m[2];
+    for (const m of r.matchAll(/^\s*(\d+)\s*[:.)]\s*(.+)$/gm)) {
+      if (asked[m[1]] != null && !raw.has(asked[m[1]])) raw.set(asked[m[1]], m[2].trim());
+    }
+  }
+  const rawFor = (sv) => parts(sv).map((part) => {
+    const dash = part.startsWith('-');
+    const answer = raw.get(dash ? part.replace(/^-\s*/, '') : part);
+    return answer == null ? null : (dash ? '-' : '') + answer.replace(/^-\s*/, '');
+  });
+
+  // What ends up on screen: show each line in the fake player and read the box.
+  const cur = document.getElementById('cur');
+  const rows = [];
+  for (let i = 0; i < SENTENCES.length; i++) {
+    const s = SENTENCES[i];
+    cur.textContent = s[1];
+    await sleep(30);
+    const final = document.querySelector('.kamel-box span')?.textContent || '';
+    const model = rawFor(s[1]);
+    rows.push({
+      kind: s[0],
+      sv: flat(s[1]),
+      plain: flat(plain[i]),
+      model: model.includes(null) ? null : flat(model.join(' ')),
+      final: flat(final),
+      plainWhy: check(s, plain[i]),
+      why: check(s, final),
+    });
+  }
+  for (const row of rows) {
+    row.changed = row.final !== row.plain;
+    row.reverted = row.model != null && row.model !== row.final && row.final === row.plain;
+  }
+
+  if (FAKE) {
+    rows.forEach((row, i) => {
+      const want = window.GUARD[i][2];
+      row.kind = want;
+      row.why = (want === 'revert' ? row.final === row.plain : row.final === row.model) ? [] : ['should ' + want];
+    });
+  }
+
+  const kinds = {};
+  for (const row of rows) {
+    const k = (kinds[row.kind] ??= { lines: 0, plainFails: 0, fails: 0, changed: 0, reverted: 0 });
+    k.lines++;
+    if (row.plainWhy.length) k.plainFails++;
+    if (row.why.length) k.fails++;
+    if (row.changed) k.changed++;
+    if (row.reverted) k.reverted++;
+  }
+  const count = (reason) => rows.filter((r) => r.why.includes(reason)).length;
+  const report = {
+    src, seconds, requests: lm.log.length, settings: lm.settings, kinds,
+    reasons: Object.fromEntries(['slang', 'negated', 'negation lost', 'word for word', 'meaning', 'empty'].map((r) => [r, count(r)])),
+    rows,
+  };
+
+  const cell = (text, cls) => {
+    const td = document.createElement('td');
+    td.textContent = text ?? '';
+    if (cls) td.className = cls;
+    return td;
+  };
+  const summary = document.createElement('table');
+  summary.innerHTML = '<tr><th>Kind</th><th>Lines</th><th>Plain fails</th><th>Smarter fails</th><th>Changed by model</th><th>Reverted by negation check</th></tr>';
+  for (const [kind, k] of Object.entries(kinds)) {
+    const tr = summary.insertRow();
+    for (const v of [kind, k.lines, k.plainFails, k.fails, k.changed, k.reverted]) tr.appendChild(cell(v));
+  }
+  document.getElementById('summary').appendChild(summary);
+  const table = document.getElementById('rows');
+  table.innerHTML = '<tr><th>Kind</th><th>Swedish</th><th>Plain</th><th>Model</th><th>Shown</th><th>Problem</th></tr>';
+  for (const row of rows) {
+    const tr = table.insertRow();
+    if (row.why.length) tr.className = 'fail';
+    tr.appendChild(cell(row.kind));
+    tr.appendChild(cell(row.sv));
+    tr.appendChild(cell(row.plain, row.plainWhy.length ? 'muted' : ''));
+    tr.appendChild(cell(row.model === row.final ? '' : row.model, 'muted'));
+    tr.appendChild(cell(row.final));
+    tr.appendChild(cell(row.why.join(', ')));
+  }
+  status(`Done in ${seconds} s, ${lm.log.length} requests to the model` +
+    (lm.settings ? ` (temperature ${lm.settings.temperature}, topK ${lm.settings.topK}).` : '.'));
+  window.__report = report;
+}
+
+run().catch((err) => {
+  status('Failed: ' + err);
+  window.__report = { error: String(err) };
+});
+</script>
+</html>
